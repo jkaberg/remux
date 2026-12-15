@@ -665,6 +665,18 @@ pub struct Config {
     /// (not 0) or many trackers will reject the announce.
     #[serde(default = "default_torrent_peer_port")]
     pub torrent_peer_port: Option<u16>,
+    /// Accept and dial uTP peers next to TCP (`TORRENT_UTP`, default false).
+    /// Some peers only speak uTP; librqbit marks its uTP as not yet stable.
+    #[serde(default)]
+    pub torrent_utp: bool,
+    /// Seconds an outgoing peer connection may take to open
+    /// (`TORRENT_PEER_CONNECT_TIMEOUT_SECS`). Unset keeps librqbit's 10 s.
+    #[serde(default)]
+    pub torrent_peer_connect_timeout_secs: Option<u64>,
+    /// Torrents that may resolve and check at once
+    /// (`TORRENT_CONCURRENT_INIT_LIMIT`). Unset keeps librqbit's 3.
+    #[serde(default)]
+    pub torrent_concurrent_init_limit: Option<usize>,
     /// Path to the bgutil-pot binary used by yt-dlp for YouTube POT token generation.
     #[serde(default = "default_bgutil_script_path")]
     pub bgutil_script_path: std::path::PathBuf,
@@ -924,6 +936,9 @@ impl Default for Config {
             disable_dht: false,
             disable_startup_tasks: false,
             torrent_peer_port: default_torrent_peer_port(),
+            torrent_utp: false,
+            torrent_peer_connect_timeout_secs: None,
+            torrent_concurrent_init_limit: None,
             bgutil_script_path: default_bgutil_script_path(),
             tmdb_base_url: default_tmdb_base_url(),
             cinemeta_base_url: default_cinemeta_base_url(),

@@ -2,10 +2,9 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
 use librqbit::{
-    AddTorrent, AddTorrentOptions, AddTorrentResponse, DhtSessionConfig,
-    ConnectionOptions, ListenerMode, ListenerOptions, PeerConnectionOptions, Session,
-    SessionOptions, SessionPersistenceConfig,
-    TorrentStatsState,
+    AddTorrent, AddTorrentOptions, AddTorrentResponse, ConnectionOptions,
+    DhtSessionConfig, ListenerMode, ListenerOptions, PeerConnectionOptions, Session,
+    SessionOptions, SessionPersistenceConfig, TorrentStatsState,
     api::{Api, TorrentIdOrHash},
     dht::DhtPersistenceConfig,
     http_api::HttpApi,
@@ -66,6 +65,32 @@ impl Drop for TorrentLease {
     }
 }
 
+/// librqbit peer settings that change how fast a stream finds its first
+/// peers. The defaults keep librqbit's own (TCP only, 10 s connect timeout,
+/// three torrents initialising at once).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PeerTuning {
+    /// Accept and dial uTP peers next to TCP.
+    pub utp: bool,
+    pub connect_timeout: Option<Duration>,
+    pub concurrent_init_limit: Option<std::num::NonZeroUsize>,
+}
+
+impl PeerTuning {
+    fn from_config(config: &crate::Config) -> Self {
+        Self {
+            utp: config.torrent_utp,
+            connect_timeout: config
+                .torrent_peer_connect_timeout_secs
+                .filter(|&secs| secs > 0)
+                .map(Duration::from_secs),
+            concurrent_init_limit: config
+                .torrent_concurrent_init_limit
+                .and_then(std::num::NonZeroUsize::new),
+        }
+    }
+}
+
 impl TorrentManager {
     pub async fn new(
         data_dir: PathBuf,
@@ -73,9 +98,11 @@ impl TorrentManager {
         http_port: Option<u16>,
         disable_dht: bool,
         peer_port: Option<u16>,
+        tuning: PeerTuning,
     ) -> Result<Self> {
         let session =
-            Self::start_session(data_dir, cache_dir, disable_dht, peer_port).await?;
+            Self::start_session(data_dir, cache_dir, disable_dht, peer_port, tuning)
+                .await?;
 
         // None → let the OS pick a free ephemeral port.
         let bind_port = http_port.unwrap_or(0);
@@ -124,26 +151,26 @@ impl TorrentManager {
         cache_dir: PathBuf,
         disable_dht: bool,
         peer_port: Option<u16>,
+        tuning: PeerTuning,
     ) -> Result<Arc<Session>> {
         const PEER_PORT_SPAN: u16 = 10;
         let attempts = peer_port.map_or(1, |_| PEER_PORT_SPAN);
         let mut last_error = None;
-        // Peer tuning for stream start, from the environment so a deployment
-        // can compare settings: REMUX_TORRENT_UTP=1 adds uTP (in and out) next
-        // to TCP; REMUX_PEER_CONNECT_TIMEOUT_SECS and
-        // REMUX_TORRENT_INIT_LIMIT override librqbit's 10 s and 3.
-        let env_u64 = |name: &str| {
-            std::env::var(name)
-                .ok()
-                .and_then(|v| v.parse::<u64>().ok())
-        };
-        let utp = env_u64("REMUX_TORRENT_UTP").is_some_and(|v| v != 0);
-        let connect_timeout = env_u64("REMUX_PEER_CONNECT_TIMEOUT_SECS").map(Duration::from_secs);
-        let init_limit = env_u64("REMUX_TORRENT_INIT_LIMIT").map(|v| v.max(1) as usize);
-        info!(utp, ?connect_timeout, ?init_limit, "torrent peer tuning");
+        let PeerTuning {
+            utp,
+            connect_timeout,
+            concurrent_init_limit,
+        } = tuning;
+        info!(
+            utp,
+            ?connect_timeout,
+            ?concurrent_init_limit,
+            "torrent peer tuning"
+        );
         for offset in 0..attempts {
             let options = SessionOptions {
-                concurrent_init_limit: init_limit,
+                concurrent_init_limit: concurrent_init_limit
+                    .map(std::num::NonZeroUsize::get),
                 connect: connect_timeout.map(|t| ConnectionOptions {
                     peer_opts: Some(PeerConnectionOptions {
                         connect_timeout: Some(t),
@@ -262,6 +289,7 @@ impl TorrentManager {
             config.torrent_http_port,
             config.disable_dht,
             config.torrent_peer_port,
+            PeerTuning::from_config(config),
         )
         .await
     }
@@ -415,7 +443,9 @@ impl TorrentManager {
             was_managed,
             add_ms = added.as_millis() as u64,
             init_ms = (initialized - added).as_millis() as u64,
-            total_ms = started.elapsed().as_millis() as u64,
+            total_ms = started
+                .elapsed()
+                .as_millis() as u64,
             "torrent resolved"
         );
         debug!(
@@ -864,6 +894,7 @@ mod tests {
             None,
             true,
             None,
+            PeerTuning::default(),
         )
         .await
         .unwrap();
@@ -907,6 +938,7 @@ mod tests {
                 None,
                 true,
                 None,
+                PeerTuning::default(),
             )
         };
         let list = |manager: &TorrentManager| {
@@ -954,6 +986,7 @@ mod tests {
                 None,
                 true,
                 None,
+                PeerTuning::default(),
             )
             .await
             .unwrap(),

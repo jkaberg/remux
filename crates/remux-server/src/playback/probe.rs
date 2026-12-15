@@ -780,7 +780,8 @@ fn run_ffprobe(
         if let Some(status) = child.try_wait()? {
             break Some(status);
         }
-        if deadline.is_some_and(|d| std::time::Instant::now() >= d) || probe_cancelled() {
+        if deadline.is_some_and(|d| std::time::Instant::now() >= d) || probe_cancelled()
+        {
             let _ = child.kill();
             let _ = child.wait();
             break None;
@@ -1471,6 +1472,7 @@ pub(crate) async fn probe_stream(
     timeout_secs: u64,
     auto_next_stream: bool,
     max_retries: usize,
+    hedging: ProbeHedging,
     probe_pool: &[db::Media],
     restrict_resolution: bool,
     allow_downloading_clip: bool,
@@ -1533,6 +1535,7 @@ pub(crate) async fn probe_stream(
         timeout_secs,
         auto_next_stream,
         max_retries,
+        hedging,
         probe_pool,
         restrict_resolution,
         allow_downloading_clip,
@@ -1691,25 +1694,55 @@ fn has_playable_stream(probed: &api::MediaSourceInfo) -> bool {
             .is_some()
 }
 
-/// Hedge delay and parallel probe limit, from `REMUX_PROBE_HEDGE_SECS`
-/// (default 5) and `REMUX_PROBE_MAX_INFLIGHT` (default 3).
-fn probe_hedging() -> (std::time::Duration, usize) {
-    let env = |name: &str, default: u64| {
-        std::env::var(name)
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(default)
+/// How fallback probes overlap: when the running probes have not answered
+/// within `delay`, the next candidate starts alongside them, up to
+/// `max_inflight` at once. From the server configuration's `ProbeHedgeSecs`
+/// and `ProbeMaxParallel`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ProbeHedging {
+    pub delay: std::time::Duration,
+    pub max_inflight: std::num::NonZeroUsize,
+}
+
+impl ProbeHedging {
+    /// One probe at a time, each until it answers or times out.
+    pub const SEQUENTIAL: Self = Self {
+        delay: std::time::Duration::MAX,
+        max_inflight: std::num::NonZeroUsize::MIN,
     };
-    (
-        std::time::Duration::from_secs(env("REMUX_PROBE_HEDGE_SECS", 5)),
-        env("REMUX_PROBE_MAX_INFLIGHT", 3).max(1) as usize,
-    )
+
+    /// `hedge_secs <= 0` or `max_parallel <= 1` probes one at a time.
+    pub fn new(hedge_secs: i64, max_parallel: i64) -> Self {
+        match (u64::try_from(hedge_secs), usize::try_from(max_parallel)) {
+            (Ok(secs @ 1..), Ok(n @ 2..)) => Self {
+                delay: std::time::Duration::from_secs(secs),
+                max_inflight: std::num::NonZeroUsize::new(n)
+                    .unwrap_or(std::num::NonZeroUsize::MIN),
+            },
+            _ => Self::SEQUENTIAL,
+        }
+    }
+}
+
+/// When the next hedge may start; a delay too large to add means never.
+fn hedge_deadline(delay: std::time::Duration) -> tokio::time::Instant {
+    let now = tokio::time::Instant::now();
+    now.checked_add(delay)
+        .unwrap_or_else(|| now + std::time::Duration::from_secs(86_400 * 365))
+}
+
+impl Default for ProbeHedging {
+    fn default() -> Self {
+        Self::new(5, 3)
+    }
 }
 
 /// Cancels every probe it handed a flag to when dropped, so whichever way
 /// `probe_with_fallback` returns, no losing ffprobe keeps running.
 #[derive(Default)]
-struct CancelOnDrop(std::sync::Mutex<Vec<std::sync::Arc<std::sync::atomic::AtomicBool>>>);
+struct CancelOnDrop(
+    std::sync::Mutex<Vec<std::sync::Arc<std::sync::atomic::AtomicBool>>>,
+);
 
 impl CancelOnDrop {
     fn add(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
@@ -1764,6 +1797,7 @@ where
         timeout_secs,
         auto_next_stream,
         max_retries,
+        ProbeHedging::default(),
         probe_pool,
         restrict_resolution,
         false,
@@ -1781,6 +1815,7 @@ async fn probe_with_fallback_options<F>(
     timeout_secs: u64,
     auto_next_stream: bool,
     max_retries: usize,
+    hedging: ProbeHedging,
     probe_pool: &[db::Media],
     restrict_resolution: bool,
     allow_downloading_clip: bool,
@@ -1825,7 +1860,10 @@ where
     // `max_inflight`). The first usable probe wins and the others are
     // cancelled, so a dead or slow torrent no longer costs a whole timeout
     // before the next one is tried. `max_inflight = 1` probes one at a time.
-    let (hedge, max_inflight) = probe_hedging();
+    let hedge = hedging.delay;
+    let max_inflight = hedging
+        .max_inflight
+        .get();
     let mut queue = all_to_try.into_iter();
     let mut running = futures::stream::FuturesUnordered::new();
     let cancels = CancelOnDrop::default();
@@ -1879,11 +1917,11 @@ where
     };
 
     let mut queue_left = start_next(&mut running, &mut attempts);
-    let mut next_hedge = tokio::time::Instant::now() + hedge;
+    let mut next_hedge = hedge_deadline(hedge);
     loop {
         if running.is_empty() && queue_left {
             queue_left = start_next(&mut running, &mut attempts);
-            next_hedge = tokio::time::Instant::now() + hedge;
+            next_hedge = hedge_deadline(hedge);
         }
         enum Event<T> {
             Done(T),
@@ -1904,7 +1942,7 @@ where
             Event::Done(done) => done,
             Event::Hedge => {
                 queue_left = start_next(&mut running, &mut attempts);
-                next_hedge = tokio::time::Instant::now() + hedge;
+                next_hedge = hedge_deadline(hedge);
                 continue;
             }
             Event::Idle => break,
@@ -3123,6 +3161,7 @@ mod probe_tests {
             10,
             false,
             0,
+            ProbeHedging::default(),
             &all,
             false,
             true,
@@ -3153,6 +3192,7 @@ mod probe_tests {
             10,
             false,
             0,
+            ProbeHedging::default(),
             &all,
             false,
             false,
@@ -3210,6 +3250,7 @@ mod probe_tests {
             10,
             false,
             0,
+            ProbeHedging::default(),
             &all,
             false,
             true,
