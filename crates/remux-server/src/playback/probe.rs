@@ -721,6 +721,22 @@ pub(crate) fn redact_urls_in(text: &str) -> String {
     out
 }
 
+thread_local! {
+    /// Set by a hedged probe on the blocking thread it runs on: once raised,
+    /// the ffprobe of a probe that lost the race is killed instead of reading
+    /// the losing torrent until its deadline.
+    static PROBE_CANCEL: std::cell::RefCell<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn probe_cancelled() -> bool {
+    PROBE_CANCEL.with(|c| {
+        c.borrow()
+            .as_ref()
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+    })
+}
+
 /// Runs ffprobe to completion, killing the process once `deadline` passes so a
 /// hung source can't leave it running after the caller has given up.
 fn run_ffprobe(
@@ -764,7 +780,7 @@ fn run_ffprobe(
         if let Some(status) = child.try_wait()? {
             break Some(status);
         }
-        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+        if deadline.is_some_and(|d| std::time::Instant::now() >= d) || probe_cancelled() {
             let _ = child.kill();
             let _ = child.wait();
             break None;
@@ -1675,6 +1691,50 @@ fn has_playable_stream(probed: &api::MediaSourceInfo) -> bool {
             .is_some()
 }
 
+/// Hedge delay and parallel probe limit, from `REMUX_PROBE_HEDGE_SECS`
+/// (default 5) and `REMUX_PROBE_MAX_INFLIGHT` (default 3).
+fn probe_hedging() -> (std::time::Duration, usize) {
+    let env = |name: &str, default: u64| {
+        std::env::var(name)
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(default)
+    };
+    (
+        std::time::Duration::from_secs(env("REMUX_PROBE_HEDGE_SECS", 5)),
+        env("REMUX_PROBE_MAX_INFLIGHT", 3).max(1) as usize,
+    )
+}
+
+/// Cancels every probe it handed a flag to when dropped, so whichever way
+/// `probe_with_fallback` returns, no losing ffprobe keeps running.
+#[derive(Default)]
+struct CancelOnDrop(std::sync::Mutex<Vec<std::sync::Arc<std::sync::atomic::AtomicBool>>>);
+
+impl CancelOnDrop {
+    fn add(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(flag.clone());
+        flag
+    }
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        for flag in self
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+        {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
 #[cfg_attr(not(test), allow(dead_code))]
 async fn probe_with_fallback<F>(
     primary: db::Media,
@@ -1760,50 +1820,105 @@ where
     // final error (see `is_rejected_master_playlist`).
     let mut primary_error: Option<anyhow::Error> = None;
 
-    for (stream, url_opt) in all_to_try {
-        let is_retry = stream.id != primary.id;
-        let url = match url_opt {
-            Some(u) => u,
-            None => {
+    // Hedged probing: when the running probes have not answered within the
+    // hedge delay, the next candidate starts alongside them (up to
+    // `max_inflight`). The first usable probe wins and the others are
+    // cancelled, so a dead or slow torrent no longer costs a whole timeout
+    // before the next one is tried. `max_inflight = 1` probes one at a time.
+    let (hedge, max_inflight) = probe_hedging();
+    let mut queue = all_to_try.into_iter();
+    let mut running = futures::stream::FuturesUnordered::new();
+    let cancels = CancelOnDrop::default();
+    let mut start_next = |running: &mut futures::stream::FuturesUnordered<_>,
+                          attempts: &mut usize|
+     -> bool {
+        for (stream, url_opt) in queue.by_ref() {
+            let Some(url) = url_opt else {
                 warn!(id = %stream.id, "skipping stream with no URL");
                 continue;
+            };
+            *attempts += 1;
+            if stream.id != primary.id {
+                info!(
+                    failed_id = %primary.id,
+                    next_id = %stream.id,
+                    next_url = %redact_url(&url),
+                    "probe failed, trying next matching stream"
+                );
+            }
+            // Headers belong to the stream being probed, not to the one that
+            // started the cascade: a fallback candidate may need different ones.
+            let headers = stream
+                .stream_info
+                .as_ref()
+                .and_then(|si| {
+                    si.descriptor
+                        .request_headers_string()
+                });
+            let f = probe_fn.clone();
+            let cancel = cancels.add();
+            let url2 = url.clone();
+            let attempt = *attempts;
+            running.push(async move {
+                let started = std::time::Instant::now();
+                let result = tokio::time::timeout(
+                    std::time::Duration::from_secs(timeout_secs),
+                    tokio::task::spawn_blocking(move || {
+                        PROBE_CANCEL.with(|c| *c.borrow_mut() = Some(cancel));
+                        let out = f(url2, headers);
+                        PROBE_CANCEL.with(|c| *c.borrow_mut() = None);
+                        out
+                    }),
+                )
+                .await;
+                (stream, url, attempt, started.elapsed(), result)
+            });
+            return true;
+        }
+        false
+    };
+
+    let mut queue_left = start_next(&mut running, &mut attempts);
+    let mut next_hedge = tokio::time::Instant::now() + hedge;
+    loop {
+        if running.is_empty() && queue_left {
+            queue_left = start_next(&mut running, &mut attempts);
+            next_hedge = tokio::time::Instant::now() + hedge;
+        }
+        enum Event<T> {
+            Done(T),
+            Hedge,
+            Idle,
+        }
+        let event = {
+            let can_hedge = queue_left && running.len() < max_inflight;
+            tokio::select! {
+                done = futures::StreamExt::next(&mut running), if !running.is_empty() => {
+                    done.map_or(Event::Idle, Event::Done)
+                }
+                _ = tokio::time::sleep_until(next_hedge), if can_hedge => Event::Hedge,
+                else => Event::Idle,
             }
         };
-        attempts += 1;
-        if is_retry {
-            info!(
-                failed_id = %primary.id,
-                next_id = %stream.id,
-                next_url = %redact_url(&url),
-                "probe failed, trying next matching stream"
-            );
-        }
-        let url2 = url.clone();
-        // Headers belong to the stream being probed, not to the one that
-        // started the cascade: a fallback candidate may need different ones.
-        let headers = stream
-            .stream_info
-            .as_ref()
-            .and_then(|si| {
-                si.descriptor
-                    .request_headers_string()
-            });
+        let (stream, url, attempt, elapsed, probe_result) = match event {
+            Event::Done(done) => done,
+            Event::Hedge => {
+                queue_left = start_next(&mut running, &mut attempts);
+                next_hedge = tokio::time::Instant::now() + hedge;
+                continue;
+            }
+            Event::Idle => break,
+        };
+        let is_retry = stream.id != primary.id;
         let stream2 = stream.clone();
         let db2 = db.clone();
-        let f = probe_fn.clone();
-        let probe_started = std::time::Instant::now();
-        let probe_result = tokio::time::timeout(
-            std::time::Duration::from_secs(timeout_secs),
-            tokio::task::spawn_blocking(move || f(url2, headers)),
-        )
-        .await;
         info!(
-            attempt = attempts,
+            attempt,
             ok = matches!(probe_result, Ok(Ok(Ok(_)))),
-            probe_ms = probe_started.elapsed().as_millis() as u64,
+            probe_ms = elapsed.as_millis() as u64,
+            inflight = running.len(),
             "probe finished"
         );
-
         match probe_result {
             Ok(Ok(Ok((mut probed, segments)))) => {
                 // Reject streams whose probed duration is suspiciously short

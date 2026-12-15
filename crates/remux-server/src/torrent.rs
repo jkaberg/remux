@@ -3,7 +3,8 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 use anyhow::{Context, Result};
 use librqbit::{
     AddTorrent, AddTorrentOptions, AddTorrentResponse, DhtSessionConfig,
-    ListenerOptions, Session, SessionOptions, SessionPersistenceConfig,
+    ConnectionOptions, ListenerMode, ListenerOptions, PeerConnectionOptions, Session,
+    SessionOptions, SessionPersistenceConfig,
     TorrentStatsState,
     api::{Api, TorrentIdOrHash},
     dht::DhtPersistenceConfig,
@@ -127,8 +128,29 @@ impl TorrentManager {
         const PEER_PORT_SPAN: u16 = 10;
         let attempts = peer_port.map_or(1, |_| PEER_PORT_SPAN);
         let mut last_error = None;
+        // Peer tuning for stream start, from the environment so a deployment
+        // can compare settings: REMUX_TORRENT_UTP=1 adds uTP (in and out) next
+        // to TCP; REMUX_PEER_CONNECT_TIMEOUT_SECS and
+        // REMUX_TORRENT_INIT_LIMIT override librqbit's 10 s and 3.
+        let env_u64 = |name: &str| {
+            std::env::var(name)
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+        };
+        let utp = env_u64("REMUX_TORRENT_UTP").is_some_and(|v| v != 0);
+        let connect_timeout = env_u64("REMUX_PEER_CONNECT_TIMEOUT_SECS").map(Duration::from_secs);
+        let init_limit = env_u64("REMUX_TORRENT_INIT_LIMIT").map(|v| v.max(1) as usize);
+        info!(utp, ?connect_timeout, ?init_limit, "torrent peer tuning");
         for offset in 0..attempts {
             let options = SessionOptions {
+                concurrent_init_limit: init_limit,
+                connect: connect_timeout.map(|t| ConnectionOptions {
+                    peer_opts: Some(PeerConnectionOptions {
+                        connect_timeout: Some(t),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
                 dht: (!disable_dht).then(|| DhtSessionConfig {
                     persistence: Some(DhtPersistenceConfig {
                         config_filename: Some(cache_dir.join("dht.json")),
@@ -142,6 +164,11 @@ impl TorrentManager {
                         port.saturating_add(offset),
                     )
                         .into(),
+                    mode: if utp {
+                        ListenerMode::TcpAndUtp
+                    } else {
+                        ListenerMode::TcpOnly
+                    },
                     ..Default::default()
                 }),
                 persistence: Some(SessionPersistenceConfig::Json {
