@@ -1543,6 +1543,144 @@ async fn download_source(
     Ok(source)
 }
 
+/// How long a warm-up keeps its torrent connected to peers after probing, so
+/// a Play pressed a little later still finds it live.
+const WARM_HOLD: std::time::Duration = std::time::Duration::from_secs(90);
+
+/// Probes, in the background, the release Play would pick for this user on
+/// this device, ranked with the device's last profile. The PlaybackInfo that
+/// follows a detail page then finds the probe cached and the torrent already
+/// connected to peers, instead of resolving and probing on the Play press.
+/// One warm-up per item and user every two minutes, two at most at once.
+pub(crate) fn warm_playback(
+    ctx: crate::AppContext,
+    user: db::User,
+    device: auth::Device,
+    item_id: Uuid,
+) {
+    static RUNNING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+    let key = format!("warm-playback:{item_id}:{}", user.id);
+    if ctx
+        .store
+        .get::<()>(key.as_str())
+        .is_some()
+    {
+        return;
+    }
+    let Ok(permit) = RUNNING.try_acquire() else {
+        debug!(%item_id, "playback warm-up skipped, two already running");
+        return;
+    };
+    ctx.store
+        .save(key, (), std::time::Duration::from_secs(120));
+    tokio::spawn(async move {
+        let started = std::time::Instant::now();
+        let source = warm_source(&ctx, &user, &device, item_id).await;
+        drop(permit);
+        let source = match source {
+            Ok(Some(source)) => source,
+            Ok(None) => {
+                debug!(%item_id, "playback warm-up found no source");
+                return;
+            }
+            Err(error) => {
+                debug!(%item_id, "playback warm-up failed: {error:#}");
+                return;
+            }
+        };
+        info!(
+            %item_id,
+            source = %source.id,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "playback warmed"
+        );
+        let Some(crate::stream::StreamDescriptor::Torrent { info_hash, .. }) = source
+            .stream_info
+            .as_ref()
+            .map(|si| &si.descriptor)
+        else {
+            return;
+        };
+        let Some(torrent) = ctx
+            .torrent
+            .read()
+            .await
+            .clone()
+        else {
+            return;
+        };
+        let _lease = torrent
+            .acquire(info_hash)
+            .await;
+        tokio::time::sleep(WARM_HOLD).await;
+    });
+}
+
+/// The release PlaybackInfo would probe first for this device, probed.
+async fn warm_source(
+    ctx: &crate::AppContext,
+    user: &db::User,
+    device: &auth::Device,
+    id: Uuid,
+) -> anyhow::Result<Option<db::Media>> {
+    let Some(media) = MediaResolveService::resolve_item(id, ctx).await? else {
+        return Ok(None);
+    };
+    let probe_cfg = db::Settings::get_config_or_default(&ctx.db).await;
+    let encoding_cfg = db::Settings::get_encoding_config(&ctx.db)
+        .await
+        .unwrap_or_default();
+    let item_language = media
+        .inherited_original_language(&ctx.db)
+        .await
+        .ok()
+        .flatten();
+    let selection = SourceSelection::load(
+        ctx,
+        user,
+        id,
+        item_language,
+        &probe_cfg,
+        encoding_cfg
+            .subtitle_mode
+            .unwrap_or_default(),
+        PlaybackPermissions::for_user(&encoding_cfg, Some(user)),
+    )
+    .await;
+    let mut service = selection.service(ctx, id, None);
+    // The profile the device sent with its last PlaybackInfo: the ranking
+    // PlaybackInfo falls back to when a request carries none.
+    let profile = crate::jellyfin_client::merge_device_profile_subtitles(
+        device,
+        device.parsed_device_profile(),
+    );
+    let max_bitrate = profile
+        .as_ref()
+        .and_then(|p| {
+            [
+                p.max_streaming_bitrate,
+                p.max_static_bitrate
+                    .filter(|b| *b > 0),
+            ]
+            .into_iter()
+            .flatten()
+            .min()
+        });
+    let ranking = selection.ranking(
+        profile.as_ref(),
+        device.is_4k_capable == Some(true),
+        None,
+        max_bitrate,
+    );
+    let prefs = selection.prefs(None, None);
+    service
+        .load(media, ranking, prefs)
+        .await?;
+    service
+        .probe_first(ranking, prefs)
+        .await
+}
+
 /// What a source continues from: the add-on's binge group and the torrent
 /// it is a file of, where known.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

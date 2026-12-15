@@ -1520,6 +1520,30 @@ pub(crate) async fn probe_stream(
         }
         return Ok((info, stream.clone(), ProbeOutcome::Cached));
     }
+    // One live probe per stream at a time: a PlaybackInfo arriving while a
+    // page-open warm-up probes the same stream waits for it and takes its
+    // result from the database instead of probing again.
+    static PROBE_LOCKS: crate::keyed_lock::KeyedLock<uuid::Uuid> =
+        crate::keyed_lock::KeyedLock::new();
+    let _probe_guard = PROBE_LOCKS
+        .lock(stream.id)
+        .await;
+    let reloaded;
+    let stream = if stream
+        .probe_data
+        .as_ref()
+        .is_some_and(|cached| reuses_cached_probe(stream, cached, store))
+    {
+        stream
+    } else {
+        reloaded = db::Media::get_by_id(db, &stream.id)
+            .await
+            .ok()
+            .flatten();
+        reloaded
+            .as_ref()
+            .unwrap_or(stream)
+    };
     // A reusable probe of another file still beats failing playback.
     let can_fallback_to_stale = stream
         .probe_data
