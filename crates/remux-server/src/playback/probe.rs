@@ -1446,6 +1446,13 @@ fn note_failed_probe(store: &remux_utils::Store, id: &uuid::Uuid) {
     store.save(failed_probe_key(id), (), FAILED_PROBE_TTL);
 }
 
+/// How long a release a probe fell back to stands in for the one it replaced.
+const PROBE_FALLBACK_TTL: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+fn probe_fallback_key(id: &uuid::Uuid) -> String {
+    format!("probe_fallback:{id}")
+}
+
 /// How long a probe of another file than listed is reused before probing
 /// again, in case the resolver now serves the listed file.
 const MISMATCHED_PROBE_TTL: std::time::Duration =
@@ -1544,6 +1551,38 @@ pub(crate) async fn probe_stream(
             .as_ref()
             .unwrap_or(stream)
     };
+    // A recent probe of this stream fell back to another release (this one
+    // was dead or slow): serve that release's probe instead of probing the
+    // dead one again, e.g. for the PlaybackInfo after a page-open warm-up.
+    if !stream
+        .probe_data
+        .as_ref()
+        .is_some_and(|cached| reuses_cached_probe(stream, cached, store))
+        && let Some(fallback) = store.get::<uuid::Uuid>(probe_fallback_key(&stream.id))
+        && let Ok(Some(effective)) = db::Media::get_by_id(db, &fallback).await
+        && effective
+            .probe_data
+            .as_ref()
+            .is_some_and(|cached| reuses_cached_probe(&effective, cached, store))
+    {
+        let alive = match effective
+            .stream_info
+            .as_ref()
+            .map(|si| &si.descriptor)
+        {
+            Some(d) => {
+                d.is_alive()
+                    .await
+            }
+            None => true,
+        };
+        if alive {
+            debug!(id = %stream.id, fallback = %effective.id, "reusing the release a recent probe fell back to");
+            let mut info = api::MediaSourceInfo::from(effective.clone());
+            apply_video_bitrate_fallback(&mut info.media_streams, info.bitrate);
+            return Ok((info, effective, ProbeOutcome::Cached));
+        }
+    }
     // A reusable probe of another file still beats failing playback.
     let can_fallback_to_stale = stream
         .probe_data
@@ -1620,6 +1659,15 @@ pub(crate) async fn probe_stream(
         }
         Err(_) => note_failed_probe(store, &stream.id),
         Ok(_) => {}
+    }
+    if let Ok((_, effective, _)) = &result
+        && effective.id != stream.id
+    {
+        store.save(
+            probe_fallback_key(&stream.id),
+            effective.id,
+            PROBE_FALLBACK_TTL,
+        );
     }
     match result {
         Ok((info, effective, true)) => Ok((info, effective, ProbeOutcome::Placeholder)),
