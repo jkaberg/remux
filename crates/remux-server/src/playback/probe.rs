@@ -3524,6 +3524,30 @@ mod timeout_tests {
     use super::*;
 
     #[test]
+    fn probe_hedging_reads_off_values_as_one_at_a_time() {
+        use std::{num::NonZeroUsize, time::Duration};
+        assert_eq!(
+            ProbeHedging::new(5, 3),
+            ProbeHedging {
+                delay: Duration::from_secs(5),
+                max_inflight: NonZeroUsize::new(3).unwrap(),
+            }
+        );
+        for (secs, parallel) in [(0, 3), (-1, 3), (5, 1), (5, 0), (5, -2)] {
+            assert_eq!(
+                ProbeHedging::new(secs, parallel),
+                ProbeHedging::SEQUENTIAL,
+                "{secs} {parallel}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_sequential_hedge_deadline_does_not_overflow() {
+        assert!(hedge_deadline(ProbeHedging::SEQUENTIAL.delay) > tokio::time::Instant::now());
+    }
+
+    #[test]
     fn probe_of_a_hung_source_is_killed_at_the_timeout() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!(
