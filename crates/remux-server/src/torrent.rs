@@ -295,6 +295,7 @@ impl TorrentManager {
         // only notices a torrent it already manages after it has fetched the
         // metadata from peers again (0.3-1.8 s, more for season packs), so look
         // the torrent up first.
+        let started = std::time::Instant::now();
         let managed = librqbit::Magnet::parse(magnet)
             .ok()
             .and_then(|magnet| magnet.as_id20())
@@ -302,6 +303,7 @@ impl TorrentManager {
                 self.session
                     .get(TorrentIdOrHash::Hash(hash))
             });
+        let was_managed = managed.is_some();
         let (torrent_id, handle) = match managed {
             Some(handle) => (handle.id(), handle),
             None => match self
@@ -318,11 +320,13 @@ impl TorrentManager {
             },
         };
 
+        let added = started.elapsed();
         tokio::time::timeout(Duration::from_secs(30), handle.wait_until_initialized())
             .await
             .context("timed out waiting for torrent metadata")?
             .context("torrent initialization failed")?;
 
+        let initialized = started.elapsed();
         let files = handle.with_metadata(|metadata| {
             metadata
                 .file_infos
@@ -379,6 +383,14 @@ impl TorrentManager {
             }
         }
 
+        info!(
+            torrent_id,
+            was_managed,
+            add_ms = added.as_millis() as u64,
+            init_ms = (initialized - added).as_millis() as u64,
+            total_ms = started.elapsed().as_millis() as u64,
+            "torrent resolved"
+        );
         debug!(
             torrent_id,
             file_idx,

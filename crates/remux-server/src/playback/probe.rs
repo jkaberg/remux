@@ -1791,11 +1791,18 @@ where
         let stream2 = stream.clone();
         let db2 = db.clone();
         let f = probe_fn.clone();
+        let probe_started = std::time::Instant::now();
         let probe_result = tokio::time::timeout(
             std::time::Duration::from_secs(timeout_secs),
             tokio::task::spawn_blocking(move || f(url2, headers)),
         )
         .await;
+        info!(
+            attempt = attempts,
+            ok = matches!(probe_result, Ok(Ok(Ok(_)))),
+            probe_ms = probe_started.elapsed().as_millis() as u64,
+            "probe finished"
+        );
 
         match probe_result {
             Ok(Ok(Ok((mut probed, segments)))) => {
