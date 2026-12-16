@@ -805,9 +805,10 @@ pub struct ServerConfiguration {
     /// Probe timeout in seconds for P2P (torrent) streams (default: 60).
     #[default(Some(60_i64))]
     pub probe_timeout_p2p_secs: Option<i64>,
-    /// HLS segment length in seconds when the client asks for none (1-10,
-    /// default 6). Shorter segments start and seek sooner.
-    #[default(Some(6_i64))]
+    /// HLS segment length in seconds that playback puts on the transcoding
+    /// URL (1-10). Unset leaves the HLS endpoint's default (6). Shorter
+    /// segments reach the first frame and a seek target sooner.
+    #[default(None)]
     pub hls_segment_length_secs: Option<i64>,
     /// When probe fails, automatically try the next stream with matching resolution and type.
     #[default(Some(true))]

@@ -216,6 +216,9 @@ pub(crate) struct PlaybackConfig {
     pub item_id: Uuid,
     pub subtitle_mode: EmbeddedSubtitleHandling,
     pub is_live: bool,
+    /// HLS segment length to put on the URL, from the server's
+    /// `HlsSegmentLengthSecs`; `None` leaves the endpoint's own default.
+    pub hls_segment_length: Option<u32>,
 }
 
 pub(crate) struct TranscodeOutcome {
@@ -628,15 +631,22 @@ fn build_video_transcode(
         .chain(max_height.map(|h| format!("&MaxHeight={h}")))
         .collect::<String>();
 
+    // Shorter segments reach the first frame sooner: the first one is written
+    // whole before it is served.
+    let segment_length = cfg
+        .hls_segment_length
+        .map(|secs| format!("&SegmentLength={secs}"))
+        .unwrap_or_default();
     let url = if let Some(segment_container) = segment_container {
         format!(
-            "/videos/{}/master.m3u8?PlaySessionId={}&MediaSourceId={}&VideoCodec={}&AudioCodec={}&SegmentContainer={}{}{}{}{}{}{}{}{}{}&ApiKey={}",
+            "/videos/{}/master.m3u8?PlaySessionId={}&MediaSourceId={}&VideoCodec={}&AudioCodec={}&SegmentContainer={}{}{}{}{}{}{}{}{}{}{}&ApiKey={}",
             cfg.item_id,
             cfg.play_session_id,
             source.id,
             video_codec,
             audio_codec,
             segment_container.as_query(),
+            segment_length,
             bitrate,
             reasons_param,
             audio_idx,
@@ -897,6 +907,7 @@ mod tests {
             item_id: Uuid::new_v4(),
             subtitle_mode: EmbeddedSubtitleHandling::default(),
             is_live: false,
+            hls_segment_length: None,
         };
         // Direct play off is what forces the decision down a transcode branch.
         let q = api::PlaybackInfoQuery {
@@ -974,6 +985,7 @@ mod tests {
             item_id: Uuid::new_v4(),
             subtitle_mode: EmbeddedSubtitleHandling::default(),
             is_live: false,
+            hls_segment_length: None,
         }
     }
 
@@ -1469,6 +1481,39 @@ mod tests {
             "{}",
             outcome.url
         );
+    }
+
+    fn hls_url_with_segment_length(secs: Option<u32>) -> String {
+        let session =
+            make_session_with_policy(remux_sdks::remux::UserPolicy::default());
+        let source = make_video_source(VideoContainer::Mkv);
+        let mut q = force_transcode_query();
+        q.device_profile = Some(api::DeviceProfile::default());
+        let cfg = PlaybackConfig {
+            hls_segment_length: secs,
+            ..base_cfg(EncodingOptions::default())
+        };
+        let TranscodeDecision::Transcode(outcome) = build_transcode_decision(
+            &source,
+            &api::TranscodeReasons::default(),
+            None,
+            &q,
+            &session,
+            &cfg,
+            true,
+        ) else {
+            panic!("expected a transcode");
+        };
+        outcome.url
+    }
+
+    #[test]
+    fn configured_segment_length_is_carried_on_the_hls_url() {
+        let url = hls_url_with_segment_length(Some(3));
+        assert!(url.contains("/master.m3u8?"), "{url}");
+        assert!(url.contains("&SegmentLength=3&"), "{url}");
+        let url = hls_url_with_segment_length(None);
+        assert!(!url.contains("SegmentLength"), "{url}");
     }
 
     #[test]

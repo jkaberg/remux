@@ -146,22 +146,9 @@ async fn create_hls_session(
     let video_codec = crate::playback::codec::CodecTarget::from(resolved_codecs.video);
     let audio_codec = resolved_codecs.audio;
     let burn_subtitle = resolved_codecs.burn_subtitle;
-    // The client's own SegmentLength wins; otherwise the server's. Shorter
-    // segments reach the first frame sooner (the first one has to be fully
-    // written before it is served) and land seeks closer to their target.
-    let segment_length = match q.segment_length {
-        Some(len) => len as u32,
-        None => crate::db::Settings::get_config_or_default(
-            &state
-                .ctx
-                .db,
-        )
-        .await
-        .hls_segment_length_secs
-        .and_then(|secs| u32::try_from(secs).ok())
-        .filter(|secs| (1..=10).contains(secs))
-        .unwrap_or(6),
-    };
+    let segment_length = q
+        .segment_length
+        .unwrap_or(6) as u32;
 
     // A playlist request never starts or moves the transcode. `StartTimeTicks`
     // is the client's resume position, not a new start: the playlist is always
