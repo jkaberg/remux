@@ -1405,8 +1405,10 @@ fn can_fallback_to_stale_probe_cache(cached: &api::MediaSourceInfo) -> bool {
                 .is_some())
 }
 
-/// How long a release a probe fell back to stands in for the one it replaced.
-const PROBE_FALLBACK_TTL: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+/// How long a release a probe fell back to stands in for the one it replaced:
+/// long enough to carry a page-open warm-up over to the Play press, short
+/// enough that a release that was only slow gets probed again soon.
+const PROBE_FALLBACK_TTL: std::time::Duration = std::time::Duration::from_secs(2 * 60);
 
 fn probe_fallback_key(id: &uuid::Uuid) -> String {
     format!("probe_fallback:{id}")
@@ -1493,36 +1495,54 @@ pub(crate) async fn probe_stream(
     let _probe_guard = PROBE_LOCKS
         .lock(stream.id)
         .await;
-    let reloaded;
+    // The caller's row is current (refresh_streams built it); take only the
+    // probe a run that held the lock before us may have stored since.
+    let merged;
     let stream = if stream
         .probe_data
         .as_ref()
         .is_some_and(|cached| reuses_cached_probe(stream, cached, store))
     {
         stream
+    } else if let Some(probe_data) = db::Media::get_by_id(db, &stream.id)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|row| row.probe_data)
+        .filter(|cached| reuses_cached_probe(stream, cached, store))
+    {
+        merged = db::Media {
+            probe_data: Some(probe_data),
+            ..stream.clone()
+        };
+        &merged
     } else {
-        reloaded = db::Media::get_by_id(db, &stream.id)
-            .await
-            .ok()
-            .flatten();
-        reloaded
-            .as_ref()
-            .unwrap_or(stream)
+        stream
     };
-    // A recent probe of this stream fell back to another release (this one
-    // was dead or slow): serve that release's probe instead of probing the
-    // dead one again, e.g. for the PlaybackInfo after a page-open warm-up.
-    if !stream
-        .probe_data
-        .as_ref()
-        .is_some_and(|cached| reuses_cached_probe(stream, cached, store))
-        && let Some(fallback) = store.get::<uuid::Uuid>(probe_fallback_key(&stream.id))
-        && let Ok(Some(effective)) = db::Media::get_by_id(db, &fallback).await
-        && effective
+    // A probe of this stream fell back to another release moments ago (this
+    // one was dead or slow): serve that release's probe instead of probing
+    // again, e.g. for the PlaybackInfo after a page-open warm-up. Only a
+    // release this request may fall back to itself.
+    if auto_next_stream
+        && !stream
             .probe_data
             .as_ref()
-            .is_some_and(|cached| reuses_cached_probe(&effective, cached, store))
+            .is_some_and(|cached| reuses_cached_probe(stream, cached, store))
+        && let Some(fallback) = store.get::<uuid::Uuid>(probe_fallback_key(&stream.id))
+        && let Some(candidate) = probe_pool
+            .iter()
+            .find(|m| m.id == *fallback)
+        && let Some(probe_data) = db::Media::get_by_id(db, &candidate.id)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|row| row.probe_data)
+        && reuses_cached_probe(candidate, &probe_data, store)
     {
+        let effective = db::Media {
+            probe_data: Some(probe_data),
+            ..candidate.clone()
+        };
         let alive = match effective
             .stream_info
             .as_ref()

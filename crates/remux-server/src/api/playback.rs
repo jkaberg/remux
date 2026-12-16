@@ -1595,6 +1595,41 @@ pub(crate) fn warm_playback(
         let _lease = torrent
             .acquire(info_hash)
             .await;
+        // A cached probe never touched the torrent: read the head through
+        // the stream endpoint, as playback will, so the torrent is added, its
+        // peers connected and its first piece on disk before Play.
+        let url = source
+            .stream_info
+            .as_ref()
+            .map(|si| {
+                si.descriptor
+                    .server_input(
+                        source.id,
+                        ctx.config
+                            .port,
+                    )
+            });
+        if let Some(url) = url {
+            let head = async {
+                let response = reqwest::Client::new()
+                    .get(&url)
+                    .header(http::header::RANGE, "bytes=0-1048575")
+                    .send()
+                    .await?;
+                response
+                    .bytes()
+                    .await
+            };
+            match tokio::time::timeout(std::time::Duration::from_secs(60), head).await {
+                Ok(Ok(bytes)) => {
+                    debug!(%item_id, bytes = bytes.len(), "warm-up read the head")
+                }
+                Ok(Err(error)) => {
+                    debug!(%item_id, "warm-up head read failed: {error:#}")
+                }
+                Err(_) => debug!(%item_id, "warm-up head read timed out"),
+            }
+        }
         tokio::time::sleep(WARM_HOLD).await;
     });
 }
