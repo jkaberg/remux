@@ -1967,13 +1967,50 @@ where
     let max_inflight = hedging
         .max_inflight
         .get();
-    let mut queue = all_to_try.into_iter();
+    // A hedge starts a candidate while the ones before it may still answer,
+    // so it only takes torrents of the primary's resolution: a slow primary
+    // must not lose to another quality, and HTTP or debrid candidates are not
+    // opened (or added to an account) just because the primary is slow. An
+    // explicit pick, the one request that may serve the downloading clip, is
+    // never hedged. Fallback after a failure still walks the whole pool.
+    let primary_tag = primary
+        .stream_info
+        .as_ref()
+        .and_then(|si| si.resolution_tag());
+    let hedgeable = |s: &db::Media| {
+        !allow_downloading_clip
+            && primary
+                .stream_info
+                .as_ref()
+                .is_some_and(|si| si.is_p2p())
+            && s.stream_info
+                .as_ref()
+                .is_some_and(|si| si.is_p2p() && si.resolution_tag() == primary_tag)
+    };
+    let mut queue = all_to_try
+        .into_iter()
+        .peekable();
     let mut running = futures::stream::FuturesUnordered::new();
     let cancels = CancelOnDrop::default();
+    // Starts the next candidate; as a hedge only if it qualifies. Returns
+    // whether candidates remain.
     let mut start_next = |running: &mut futures::stream::FuturesUnordered<_>,
-                          attempts: &mut usize|
+                          attempts: &mut usize,
+                          as_hedge: bool|
      -> bool {
-        for (stream, url_opt) in queue.by_ref() {
+        loop {
+            if as_hedge
+                && !queue
+                    .peek()
+                    .is_some_and(|(s, _)| hedgeable(s))
+            {
+                return queue
+                    .peek()
+                    .is_some();
+            }
+            let Some((stream, url_opt)) = queue.next() else {
+                return false;
+            };
             let Some(url) = url_opt else {
                 warn!(id = %stream.id, "skipping stream with no URL");
                 continue;
@@ -2005,27 +2042,39 @@ where
                 let result = tokio::time::timeout(
                     std::time::Duration::from_secs(timeout_secs),
                     tokio::task::spawn_blocking(move || {
+                        /// Clears the flag however the probe ends, a panic
+                        /// included: blocking threads are reused, and a flag
+                        /// left behind would kill an unrelated ffprobe.
+                        struct ClearCancel;
+                        impl Drop for ClearCancel {
+                            fn drop(&mut self) {
+                                PROBE_CANCEL.with(|c| *c.borrow_mut() = None);
+                            }
+                        }
                         PROBE_CANCEL.with(|c| *c.borrow_mut() = Some(cancel));
-                        let out = f(url2, headers);
-                        PROBE_CANCEL.with(|c| *c.borrow_mut() = None);
-                        out
+                        let _clear = ClearCancel;
+                        f(url2, headers)
                     }),
                 )
                 .await;
                 (stream, url, attempt, started.elapsed(), result)
             });
-            return true;
+            return queue
+                .peek()
+                .is_some();
         }
-        false
     };
 
-    let mut queue_left = start_next(&mut running, &mut attempts);
+    let mut queue_left = start_next(&mut running, &mut attempts, false);
     let mut next_hedge = hedge_deadline(hedge);
+    // Set when a probe ended without a winner: its replacement starts at once.
+    let mut replace_finished = false;
     loop {
-        if running.is_empty() && queue_left {
-            queue_left = start_next(&mut running, &mut attempts);
+        if queue_left && (running.is_empty() || replace_finished) {
+            queue_left = start_next(&mut running, &mut attempts, false);
             next_hedge = hedge_deadline(hedge);
         }
+        replace_finished = false;
         enum Event<T> {
             Done(T),
             Hedge,
@@ -2042,9 +2091,14 @@ where
             }
         };
         let (stream, url, attempt, elapsed, probe_result) = match event {
-            Event::Done(done) => done,
+            Event::Done(done) => {
+                // Unless this one wins (and returns), it ended without a usable
+                // probe.
+                replace_finished = true;
+                done
+            }
             Event::Hedge => {
-                queue_left = start_next(&mut running, &mut attempts);
+                queue_left = start_next(&mut running, &mut attempts, true);
                 next_hedge = hedge_deadline(hedge);
                 continue;
             }
@@ -3647,7 +3701,10 @@ mod timeout_tests {
 
     #[tokio::test]
     async fn a_sequential_hedge_deadline_does_not_overflow() {
-        assert!(hedge_deadline(ProbeHedging::SEQUENTIAL.delay) > tokio::time::Instant::now());
+        assert!(
+            hedge_deadline(ProbeHedging::SEQUENTIAL.delay)
+                > tokio::time::Instant::now()
+        );
     }
 
     #[test]
