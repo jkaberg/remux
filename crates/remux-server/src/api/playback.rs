@@ -1549,6 +1549,10 @@ async fn download_source(
 
 /// How long a warm-up keeps its torrent connected to peers after probing, so
 /// a Play pressed a little later still finds it live.
+/// How much of the opening a warm-up demuxes: segment 0 and a little more.
+const WARM_PREROLL: std::time::Duration = std::time::Duration::from_secs(12);
+/// A swarm that cannot deliver the opening in this long is left to Play.
+const WARM_PREROLL_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
 const WARM_HOLD: std::time::Duration = std::time::Duration::from_secs(90);
 
 /// Probes, in the background, the release Play would pick for this user on
@@ -1616,39 +1620,73 @@ pub(crate) fn warm_playback(
         let _lease = torrent
             .acquire(info_hash)
             .await;
-        // A cached probe never touched the torrent: read the head through
-        // the stream endpoint, as playback will, so the torrent is added, its
-        // peers connected and its first piece on disk before Play.
-        let url = source
+        // A cached probe never touched the torrent. Demux the opening seconds
+        // of the transcoder's own input, copying to nowhere, so the torrent
+        // fetches what segment 0 will read first before Play, whatever the
+        // container's layout: a Matroska header and first cluster, an MP4
+        // index at the end of the file.
+        let input = source
             .stream_info
             .as_ref()
-            .map(|si| {
+            .filter(|si| {
                 si.descriptor
-                    .server_input(
-                        source.id,
-                        ctx.config
-                            .port,
-                    )
+                    .is_p2p()
+            })
+            .map(|si| {
+                crate::stream::lean_input(
+                    &si.descriptor
+                        .server_input(
+                            source.id,
+                            ctx.config
+                                .port,
+                        ),
+                )
+                .into_owned()
             });
-        if let Some(url) = url {
-            let head = async {
-                let response = reqwest::Client::new()
-                    .get(&url)
-                    .header(http::header::RANGE, "bytes=0-1048575")
-                    .send()
-                    .await?;
-                response
-                    .bytes()
-                    .await
-            };
-            match tokio::time::timeout(std::time::Duration::from_secs(60), head).await {
-                Ok(Ok(bytes)) => {
-                    debug!(%item_id, bytes = bytes.len(), "warm-up read the head")
-                }
+        if let Some(input) = input {
+            let preroll_secs = WARM_PREROLL
+                .as_secs()
+                .to_string();
+            let preroll = tokio::process::Command::new(crate::tools::ffmpeg())
+                .args([
+                    "-nostdin",
+                    "-v",
+                    "error",
+                    "-analyzeduration",
+                    "1000000",
+                    "-probesize",
+                    "1000000",
+                    "-i",
+                    &input,
+                    "-map",
+                    "0:v:0?",
+                    "-map",
+                    "0:a:0?",
+                    "-t",
+                    &preroll_secs,
+                    "-c",
+                    "copy",
+                    "-f",
+                    "null",
+                    "-",
+                ])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .kill_on_drop(true)
+                .status();
+            let started = std::time::Instant::now();
+            match tokio::time::timeout(WARM_PREROLL_DEADLINE, preroll).await {
+                Ok(Ok(status)) => debug!(
+                    %item_id,
+                    ok = status.success(),
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "warm-up pre-rolled the opening"
+                ),
                 Ok(Err(error)) => {
-                    debug!(%item_id, "warm-up head read failed: {error:#}")
+                    debug!(%item_id, "warm-up pre-roll failed to start: {error}")
                 }
-                Err(_) => debug!(%item_id, "warm-up head read timed out"),
+                Err(_) => debug!(%item_id, "warm-up pre-roll timed out"),
             }
         }
         tokio::time::sleep(WARM_HOLD).await;
