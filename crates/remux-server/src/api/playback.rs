@@ -1628,10 +1628,7 @@ pub(crate) fn warm_playback(
         let input = source
             .stream_info
             .as_ref()
-            .filter(|si| {
-                si.descriptor
-                    .is_p2p()
-            })
+            .filter(|si| si.is_p2p())
             .map(|si| {
                 crate::stream::lean_input(
                     &si.descriptor
