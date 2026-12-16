@@ -1057,6 +1057,18 @@ fn add_hls_extension_compat_args(
 }
 
 /// Build the ffmpeg CLI args for an HLS transcode.
+/// The HLS transcoder's input: the Matroska lean view of our own stream link
+/// (see [`crate::mkv_lean`]), except for a live stream.
+fn transcoder_input(params: &TranscodeParams) -> String {
+    if params.is_live {
+        params
+            .input_url
+            .clone()
+    } else {
+        crate::stream::lean_input(&params.input_url).into_owned()
+    }
+}
+
 pub(crate) fn build_hls_args(params: &TranscodeParams) -> Vec<String> {
     let accel = params
         .accelerator
@@ -1180,9 +1192,14 @@ pub(crate) fn build_hls_args(params: &TranscodeParams) -> Vec<String> {
         ),
     );
 
-    // Input seek (fast, before -i) — not applicable to live streams
+    // Input seek (fast, before -i) — not applicable to live streams. None
+    // at zero: a seek makes the Matroska demuxer load its index from the end
+    // of the file, a read a torrent has to fetch before the first frame.
     if !params.is_live {
-        if let Some(ticks) = params.start_time_ticks {
+        if let Some(ticks) = params
+            .start_time_ticks
+            .filter(|ticks| *ticks > 0)
+        {
             let secs = ticks as f64 / 10_000_000.0;
             args.extend(["-ss".into(), format!("{:.6}", secs)]);
         }
@@ -1213,9 +1230,7 @@ pub(crate) fn build_hls_args(params: &TranscodeParams) -> Vec<String> {
     args.extend([
         "-copyts".into(),
         "-i".into(),
-        params
-            .input_url
-            .clone(),
+        transcoder_input(params),
         "-avoid_negative_ts".into(),
         "disabled".into(),
         "-max_muxing_queue_size".into(),
@@ -2212,17 +2227,18 @@ pub(crate) fn build_progressive_args(
         ),
     );
 
-    // Input seek (fast, before -i)
-    if let Some(ticks) = params.start_time_ticks {
+    // Input seek (fast, before -i); none at zero, as in `build_hls_args`.
+    if let Some(ticks) = params
+        .start_time_ticks
+        .filter(|ticks| *ticks > 0)
+    {
         let secs = ticks as f64 / 10_000_000.0;
         args.extend(["-ss".into(), format!("{:.6}", secs)]);
     }
 
     args.extend([
         "-i".into(),
-        params
-            .input_url
-            .clone(),
+        crate::stream::lean_input(&params.input_url).into_owned(),
     ]);
 
     let tonemap = TonemapOptions {
