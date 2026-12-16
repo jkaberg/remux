@@ -620,6 +620,10 @@ async fn items_playbackinfo_inner(
         item_id: id,
         subtitle_mode,
         is_live,
+        hls_segment_length: probe_cfg
+            .hls_segment_length_secs
+            .and_then(|secs| u32::try_from(secs).ok())
+            .filter(|secs| (1..=10).contains(secs)),
     };
 
     let playback_permissions =
