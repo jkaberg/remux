@@ -1729,6 +1729,17 @@ async fn warm_source(
     service
         .load(media, ranking, prefs)
         .await?;
+    // Only a torrent is warmed. A debrid or other HTTP release would be
+    // resolved on a page view: for an uncached one that can add it to the
+    // debrid account, all for a title nobody may play.
+    if !service
+        .candidate()
+        .stream_info
+        .as_ref()
+        .is_some_and(|si| si.is_p2p())
+    {
+        return Ok(None);
+    }
     service
         .probe_first(ranking, prefs)
         .await
